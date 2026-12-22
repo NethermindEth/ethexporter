@@ -128,6 +128,11 @@ Per-address (with network and chain_id labels):
 - eth_is_contract{name, address, network, chain_id}
 - eth_code_size_bytes{name, address, network, chain_id}
 - eth_last_updated_unixtime{name, address, network, chain_id}
+- eth_balance_up{name, address, network, chain_id}: 1 if the last balance read worked, 0 if it failed
+
+When a balance read fails, the exporter keeps the last known values and sets `eth_balance_up` to 0. It does not report a zero balance. Before the first successful read, `eth_balance` and `eth_balance_pending` are not shown.
+
+If the chain ID call fails at startup, the exporter uses the configured `chain_id` and tries the call again on each update.
 
 Exporter totals:
 

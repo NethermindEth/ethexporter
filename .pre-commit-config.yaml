@@ -29,7 +29,7 @@ repos:
       - id: hadolint-docker
         name: hadolint (Dockerfile linter via container)
         language: docker_image
-        entry: hadolint/hadolint:latest hadolint
+        entry: hadolint/hadolint:v2.17.0 hadolint
         files: (?i)(^|/)(dockerfile|Dockerfile)$
         require_serial: true
 

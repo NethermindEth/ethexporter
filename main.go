@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -64,12 +66,22 @@ type Watching struct {
 	Up bool
 }
 
+// redactURL gives the error text without the RPC URL.
+// RPC URLs can contain API keys, so do not write them to the logs.
+func redactURL(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return strings.ReplaceAll(err.Error(), urlErr.URL, "<rpc-url>")
+	}
+	return err.Error()
+}
+
 // chainIDOrFallback gets the chain ID from the RPC.
 // If the call fails, it uses the configured chain ID.
 func chainIDOrFallback(networkName string, client *ethclient.Client, expectedChainID *big.Int) *big.Int {
 	actualChainID, err := GetChainID(client)
 	if err != nil {
-		fmt.Printf("Warning: network %s: %v\n", networkName, err)
+		fmt.Printf("Warning: network %s: %v\n", networkName, redactURL(err))
 		return expectedChainID
 	}
 	if expectedChainID != nil && actualChainID.Cmp(expectedChainID) != 0 {
@@ -111,7 +123,7 @@ func GetChainID(client *ethclient.Client) (*big.Int, error) {
 
 	chainID, err := client.ChainID(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get chain ID: %v", err)
+		return nil, fmt.Errorf("failed to get chain ID: %w", err)
 	}
 	return chainID, nil
 }
@@ -356,7 +368,7 @@ func UpdateAddressMetrics(w *Watching) {
 	// A failed RPC call must not show as a zero balance.
 	bal, err := client.BalanceAt(ctx, addr, nil)
 	if err != nil {
-		fmt.Printf("Warning: network %s: balance of %s: %v\n", w.Network, w.Name, err)
+		fmt.Printf("Warning: network %s: balance of %s: %v\n", w.Network, w.Name, redactURL(err))
 		watchingMu.Lock()
 		w.Up = false
 		watchingMu.Unlock()

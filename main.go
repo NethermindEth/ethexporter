@@ -28,11 +28,13 @@ var (
 )
 
 type NetworkConfig struct {
-	Name      string
-	RPC       string
-	Client    *ethclient.Client
-	ChainID   *big.Int
-	Addresses []*Watching
+	Name    string
+	RPC     string
+	Client  *ethclient.Client
+	ChainID *big.Int
+	// ChainIDFromRPC is true when the RPC gave the chain ID.
+	ChainIDFromRPC bool
+	Addresses      []*Watching
 }
 
 type YAMLConfig struct {
@@ -77,25 +79,30 @@ func redactURL(err error) string {
 }
 
 // chainIDOrFallback gets the chain ID from the RPC.
-// If the call fails, it uses the configured chain ID.
-func chainIDOrFallback(networkName string, client *ethclient.Client, expectedChainID *big.Int) *big.Int {
+// If the call fails, it uses the configured chain ID and returns false.
+func chainIDOrFallback(networkName string, client *ethclient.Client, expectedChainID *big.Int) (*big.Int, bool) {
 	actualChainID, err := GetChainID(client)
 	if err != nil {
 		fmt.Printf("Warning: network %s: %v\n", networkName, redactURL(err))
-		return expectedChainID
+		return expectedChainID, false
 	}
+	warnChainIDMismatch(networkName, expectedChainID, actualChainID)
+	return actualChainID, true
+}
+
+func warnChainIDMismatch(networkName string, expectedChainID, actualChainID *big.Int) {
 	if expectedChainID != nil && actualChainID.Cmp(expectedChainID) != 0 {
 		fmt.Printf("Warning: Chain ID mismatch for network %s: expected %v, got %v\n", networkName, expectedChainID, actualChainID)
 	}
-	return actualChainID
 }
 
-// RefreshMissingChainIDs tries again to get the chain ID for networks that do not have one.
+// RefreshMissingChainIDs tries again to get the chain ID for networks
+// that did not get it from the RPC. Until then, they keep the configured chain ID.
 func RefreshMissingChainIDs() {
 	watchingMu.RLock()
 	var missing []*NetworkConfig
 	for _, network := range networks {
-		if network.ChainID == nil {
+		if !network.ChainIDFromRPC {
 			missing = append(missing, network)
 		}
 	}
@@ -107,7 +114,9 @@ func RefreshMissingChainIDs() {
 			continue
 		}
 		watchingMu.Lock()
+		warnChainIDMismatch(network.Name, network.ChainID, chainID)
 		network.ChainID = chainID
+		network.ChainIDFromRPC = true
 		watchingMu.Unlock()
 	}
 }
@@ -223,13 +232,14 @@ func InitializeNetworksFromYAML(config *YAMLConfig) error {
 			return fmt.Errorf("failed to connect to network %s: %v", networkName, err)
 		}
 
-		actualChainID := chainIDOrFallback(networkName, client, expectedChainID)
+		actualChainID, fromRPC := chainIDOrFallback(networkName, client, expectedChainID)
 
 		networks[networkName] = &NetworkConfig{
-			Name:    networkName,
-			RPC:     networkConfig.RPC,
-			Client:  client,
-			ChainID: actualChainID,
+			Name:           networkName,
+			RPC:            networkConfig.RPC,
+			Client:         client,
+			ChainID:        actualChainID,
+			ChainIDFromRPC: fromRPC,
 		}
 
 		for addrName, addrValue := range networkConfig.Addresses {
@@ -311,13 +321,14 @@ func InitializeNetworks() error {
 				return fmt.Errorf("failed to connect to network %s: %v", networkName, err)
 			}
 
-			actualChainID := chainIDOrFallback(networkName, client, expectedChainID)
+			actualChainID, fromRPC := chainIDOrFallback(networkName, client, expectedChainID)
 
 			networks[networkName] = &NetworkConfig{
-				Name:    networkName,
-				RPC:     val,
-				Client:  client,
-				ChainID: actualChainID,
+				Name:           networkName,
+				RPC:            val,
+				Client:         client,
+				ChainID:        actualChainID,
+				ChainIDFromRPC: fromRPC,
 			}
 		}
 	}

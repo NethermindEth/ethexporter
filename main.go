@@ -2,9 +2,11 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -26,11 +28,13 @@ var (
 )
 
 type NetworkConfig struct {
-	Name      string
-	RPC       string
-	Client    *ethclient.Client
-	ChainID   *big.Int
-	Addresses []*Watching
+	Name    string
+	RPC     string
+	Client  *ethclient.Client
+	ChainID *big.Int
+	// ChainIDFromRPC is true when the RPC gave the chain ID.
+	ChainIDFromRPC bool
+	Addresses      []*Watching
 }
 
 type YAMLConfig struct {
@@ -60,6 +64,61 @@ type Watching struct {
 	IsContract     bool
 	CodeSize       int
 	LastUpdated    int64
+	// Up is true when the last balance read was successful.
+	Up bool
+}
+
+// redactURL gives the error text without the RPC URL.
+// RPC URLs can contain API keys, so do not write them to the logs.
+func redactURL(err error) string {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return strings.ReplaceAll(err.Error(), urlErr.URL, "<rpc-url>")
+	}
+	return err.Error()
+}
+
+// chainIDOrFallback gets the chain ID from the RPC.
+// If the call fails, it uses the configured chain ID and returns false.
+func chainIDOrFallback(networkName string, client *ethclient.Client, expectedChainID *big.Int) (*big.Int, bool) {
+	actualChainID, err := GetChainID(client)
+	if err != nil {
+		fmt.Printf("Warning: network %s: %v\n", networkName, redactURL(err))
+		return expectedChainID, false
+	}
+	warnChainIDMismatch(networkName, expectedChainID, actualChainID)
+	return actualChainID, true
+}
+
+func warnChainIDMismatch(networkName string, expectedChainID, actualChainID *big.Int) {
+	if expectedChainID != nil && actualChainID.Cmp(expectedChainID) != 0 {
+		fmt.Printf("Warning: Chain ID mismatch for network %s: expected %v, got %v\n", networkName, expectedChainID, actualChainID)
+	}
+}
+
+// RefreshMissingChainIDs tries again to get the chain ID for networks
+// that did not get it from the RPC. Until then, they keep the configured chain ID.
+func RefreshMissingChainIDs() {
+	watchingMu.RLock()
+	var missing []*NetworkConfig
+	for _, network := range networks {
+		if !network.ChainIDFromRPC {
+			missing = append(missing, network)
+		}
+	}
+	watchingMu.RUnlock()
+
+	for _, network := range missing {
+		chainID, err := GetChainID(network.Client)
+		if err != nil {
+			continue
+		}
+		watchingMu.Lock()
+		warnChainIDMismatch(network.Name, network.ChainID, chainID)
+		network.ChainID = chainID
+		network.ChainIDFromRPC = true
+		watchingMu.Unlock()
+	}
 }
 
 func ConnectionToGeth(url string) (*ethclient.Client, error) {
@@ -73,7 +132,7 @@ func GetChainID(client *ethclient.Client) (*big.Int, error) {
 
 	chainID, err := client.ChainID(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("failed to get chain ID: %v", err)
+		return nil, fmt.Errorf("failed to get chain ID: %w", err)
 	}
 	return chainID, nil
 }
@@ -173,32 +232,22 @@ func InitializeNetworksFromYAML(config *YAMLConfig) error {
 			return fmt.Errorf("failed to connect to network %s: %v", networkName, err)
 		}
 
-		actualChainID, err := GetChainID(client)
-		if err != nil {
-			actualChainID = nil
-		} else {
-			if expectedChainID != nil {
-				if actualChainID.Cmp(expectedChainID) != 0 {
-					fmt.Printf("Warning: Chain ID mismatch for network %s: expected %v, got %v\n", networkName, expectedChainID, actualChainID)
-				}
-			}
-		}
+		actualChainID, fromRPC := chainIDOrFallback(networkName, client, expectedChainID)
 
 		networks[networkName] = &NetworkConfig{
-			Name:    networkName,
-			RPC:     networkConfig.RPC,
-			Client:  client,
-			ChainID: actualChainID,
+			Name:           networkName,
+			RPC:            networkConfig.RPC,
+			Client:         client,
+			ChainID:        actualChainID,
+			ChainIDFromRPC: fromRPC,
 		}
 
 		for addrName, addrValue := range networkConfig.Addresses {
 			if common.IsHexAddress(addrValue) {
 				w := &Watching{
-					Name:           addrName,
-					Address:        addrValue,
-					Network:        networkName,
-					Balance:        "0",
-					BalancePending: "0",
+					Name:    addrName,
+					Address: addrValue,
+					Network: networkName,
 				}
 				allWatching = append(allWatching, w)
 			}
@@ -224,11 +273,9 @@ func LoadAddressesFromYAML(config *YAMLConfig) error {
 		for addrName, addrValue := range networkConfig.Addresses {
 			if common.IsHexAddress(addrValue) {
 				w := &Watching{
-					Name:           addrName,
-					Address:        addrValue,
-					Network:        networkName,
-					Balance:        "0",
-					BalancePending: "0",
+					Name:    addrName,
+					Address: addrValue,
+					Network: networkName,
 				}
 				allWatching = append(allWatching, w)
 			}
@@ -274,22 +321,14 @@ func InitializeNetworks() error {
 				return fmt.Errorf("failed to connect to network %s: %v", networkName, err)
 			}
 
-			actualChainID, err := GetChainID(client)
-			if err != nil {
-				actualChainID = nil
-			} else {
-				if expectedChainID != nil {
-					if actualChainID.Cmp(expectedChainID) != 0 {
-						fmt.Printf("Warning: Chain ID mismatch for network %s: expected %v, got %v\n", networkName, expectedChainID, actualChainID)
-					}
-				}
-			}
+			actualChainID, fromRPC := chainIDOrFallback(networkName, client, expectedChainID)
 
 			networks[networkName] = &NetworkConfig{
-				Name:    networkName,
-				RPC:     val,
-				Client:  client,
-				ChainID: actualChainID,
+				Name:           networkName,
+				RPC:            val,
+				Client:         client,
+				ChainID:        actualChainID,
+				ChainIDFromRPC: fromRPC,
 			}
 		}
 	}
@@ -336,14 +375,24 @@ func UpdateAddressMetrics(w *Watching) {
 
 	client := network.Client
 
-	var balanceStr, pendingStr string
-	var nonce, pnonce uint64
-	var isContract bool
-	var codeSize int
-
-	if bal, err := client.BalanceAt(ctx, addr, nil); err == nil {
-		balanceStr = ToEther(bal).String()
+	// If the balance read fails, keep the last values and mark the address as down.
+	// A failed RPC call must not show as a zero balance.
+	bal, err := client.BalanceAt(ctx, addr, nil)
+	if err != nil {
+		fmt.Printf("Warning: network %s: balance of %s: %v\n", w.Network, w.Name, redactURL(err))
+		watchingMu.Lock()
+		w.Up = false
+		watchingMu.Unlock()
+		return
 	}
+	balanceStr := ToEther(bal).String()
+
+	// The other reads are optional. If one fails, keep its last value.
+	watchingMu.RLock()
+	pendingStr := w.BalancePending
+	nonce, pnonce := w.Nonce, w.NoncePending
+	isContract, codeSize := w.IsContract, w.CodeSize
+	watchingMu.RUnlock()
 
 	if pbal, err := client.PendingBalanceAt(ctx, addr); err == nil {
 		pendingStr = ToEther(pbal).String()
@@ -369,6 +418,7 @@ func UpdateAddressMetrics(w *Watching) {
 	w.IsContract = isContract
 	w.CodeSize = codeSize
 	w.LastUpdated = time.Now().Unix()
+	w.Up = true
 	watchingMu.Unlock()
 }
 
@@ -388,25 +438,27 @@ func MetricsHttp(w http.ResponseWriter, r *http.Request) {
 
 	watchingMu.RLock()
 	for _, v := range allWatching {
-		balStr := v.Balance
-		if balStr == "" {
-			balStr = "0"
-		}
-		bal := big.NewFloat(0)
-		bal.SetString(balStr)
-		total.Add(total, bal)
-
 		chainID := "unknown"
 		if network, exists := networks[v.Network]; exists && network.ChainID != nil {
 			chainID = network.ChainID.String()
 		}
 
-		allOut = append(allOut, fmt.Sprintf("eth_balance{name=\"%v\",address=\"%v\",network=\"%v\",chain_id=\"%v\"} %v", v.Name, v.Address, v.Network, chainID, balStr))
-		pbalStr := v.BalancePending
-		if pbalStr == "" {
-			pbalStr = "0"
+		up := 0
+		if v.Up {
+			up = 1
 		}
-		allOut = append(allOut, fmt.Sprintf("eth_balance_pending{name=\"%v\",address=\"%v\",network=\"%v\",chain_id=\"%v\"} %v", v.Name, v.Address, v.Network, chainID, pbalStr))
+		allOut = append(allOut, fmt.Sprintf("eth_balance_up{name=\"%v\",address=\"%v\",network=\"%v\",chain_id=\"%v\"} %d", v.Name, v.Address, v.Network, chainID, up))
+
+		// Show the balance only after one successful read. Before that, it is not known.
+		if v.Balance != "" {
+			bal := big.NewFloat(0)
+			bal.SetString(v.Balance)
+			total.Add(total, bal)
+			allOut = append(allOut, fmt.Sprintf("eth_balance{name=\"%v\",address=\"%v\",network=\"%v\",chain_id=\"%v\"} %v", v.Name, v.Address, v.Network, chainID, v.Balance))
+		}
+		if v.BalancePending != "" {
+			allOut = append(allOut, fmt.Sprintf("eth_balance_pending{name=\"%v\",address=\"%v\",network=\"%v\",chain_id=\"%v\"} %v", v.Name, v.Address, v.Network, chainID, v.BalancePending))
+		}
 		allOut = append(allOut, fmt.Sprintf("eth_nonce{name=\"%v\",address=\"%v\",network=\"%v\",chain_id=\"%v\"} %d", v.Name, v.Address, v.Network, chainID, v.Nonce))
 		allOut = append(allOut, fmt.Sprintf("eth_nonce_pending{name=\"%v\",address=\"%v\",network=\"%v\",chain_id=\"%v\"} %d", v.Name, v.Address, v.Network, chainID, v.NoncePending))
 		if v.IsContract {
@@ -421,7 +473,6 @@ func MetricsHttp(w http.ResponseWriter, r *http.Request) {
 
 		networkStats[v.Network]++
 	}
-	watchingMu.RUnlock()
 	for networkName, count := range networkStats {
 		chainID := "unknown"
 		if network, exists := networks[networkName]; exists && network.ChainID != nil {
@@ -429,6 +480,7 @@ func MetricsHttp(w http.ResponseWriter, r *http.Request) {
 		}
 		allOut = append(allOut, fmt.Sprintf("eth_addresses_total{network=\"%v\",chain_id=\"%v\"} %d", networkName, chainID, count))
 	}
+	watchingMu.RUnlock()
 
 	allOut = append(allOut, fmt.Sprintf("eth_contract_addresses_total %d", contracts))
 	allOut = append(allOut, fmt.Sprintf("eth_eoa_addresses_total %d", eoas))
@@ -457,11 +509,9 @@ func OpenAddressesFromEnv() error {
 
 				if common.IsHexAddress(val) {
 					w := &Watching{
-						Name:           addrName,
-						Address:        val,
-						Network:        networkName,
-						Balance:        "0",
-						BalancePending: "0",
+						Name:    addrName,
+						Address: val,
+						Network: networkName,
 					}
 					allWatching = append(allWatching, w)
 					loaded++
@@ -494,11 +544,9 @@ func OpenAddressesFromEnv() error {
 				}
 
 				w := &Watching{
-					Name:           name,
-					Address:        val,
-					Network:        networkName,
-					Balance:        "0",
-					BalancePending: "0",
+					Name:    name,
+					Address: val,
+					Network: networkName,
 				}
 				allWatching = append(allWatching, w)
 				loaded++
@@ -584,6 +632,8 @@ func main() {
 	go func() {
 		for {
 			t1 := time.Now()
+
+			RefreshMissingChainIDs()
 
 			concurrency := 8
 			sem := make(chan struct{}, concurrency)
